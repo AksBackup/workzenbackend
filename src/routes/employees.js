@@ -582,6 +582,15 @@ router.put('/:id', requireAdmin, asyncHandler(async (req, res) => {
         `UPDATE employees SET ${updates.join(', ')} WHERE id = ? AND company_id = ?`,
         values
     );
+    // Employees created by "Import from Device" start flagged profile_incomplete; the flag clears itself once
+    // the profile has what payroll needs (a salary and a department).
+    try {
+        if (await require('../utils/columnCache').hasColumn('employees', 'profile_incomplete')) {
+            await pool.query(
+                "UPDATE employees SET profile_incomplete = 0 WHERE id = ? AND company_id = ? AND profile_incomplete = 1 AND salary IS NOT NULL AND salary > 0 AND (department_id IS NOT NULL OR (department IS NOT NULL AND department <> ''))",
+                [req.params.id, req.user.companyId]);
+        }
+    } catch (_) { /* best effort */ }
     if (forceNoShifts) await saveEmployeeShifts(pool, req.user.companyId, req.params.id, []);
     else if (putShiftIds) await saveEmployeeShifts(pool, req.user.companyId, req.params.id, putShiftIds);
     return res.json(salaryWarning ? { message: 'Updated', warnings: [salaryWarning] } : { message: 'Updated' });
