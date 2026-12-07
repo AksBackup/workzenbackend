@@ -95,6 +95,7 @@ const adHocPaymentRoutes = require('./routes/adHocPayments');
 const salaryStructureRoutes = require('./routes/salaryStructures');
 const appUserRoutes = require('./routes/appUsers');
 const importDataRoutes = require('./routes/importData');
+const deviceImportRoutes = require('./routes/deviceImport');
 const bonusRoutes = require('./routes/bonuses');
 const conveyanceRoutes = require('./routes/conveyance');
 const reportRoutes = require('./routes/reports');
@@ -208,6 +209,7 @@ app.use('/ad-hoc-payments', verifyFirebaseToken, requireUnlocked, adHocPaymentRo
 app.use('/salary-structures', verifyFirebaseToken, requireUnlocked, salaryStructureRoutes);
 app.use('/app-users', appUserRoutes);
 app.use('/import', importDataRoutes);
+app.use('/device-import', deviceImportRoutes);
 app.use('/bonuses', verifyFirebaseToken, requireUnlocked, bonusRoutes);
 app.use('/conveyance', verifyFirebaseToken, requireUnlocked, conveyanceRoutes);
 app.use('/reports', reportRoutes);
