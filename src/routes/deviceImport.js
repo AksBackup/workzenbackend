@@ -218,35 +218,46 @@ async function rederiveDay(companyId, employeeId, date, deviceId, verifyMode) {
 }
 
 /**
- * Core punch import, shared by POST /punches (punches the app read from a device / file) and
- * POST /punches-from-raw (punches a cloud device already pushed into raw_punches).
- * items: [{ code, ts: 'YYYY-MM-DD HH:mm:ss', verify, inout }]
- * A punch is a duplicate when the same employee already has a punch at that exact second (from ANY source).
- * Overtime is NOT calculated here - the client calls POST /batches/:id/overtime afterwards so it can show real progress.
+ * POST /device-import/punches
+ * { batch_id, device_id, punches: [{ user_id, timestamp: 'YYYY-MM-DD HH:mm:ss', verify_mode?, in_out_mode? }] }
+ * <= 2000 per call. A punch is a duplicate when the same employee already has a punch at that exact second
+ * (from ANY source), so re-running an import or overlapping a live sync never double counts.
+ * Punches whose user id matches no employee are counted as `unmatched` and not stored in attendance.
  */
-async function importPunchList(companyId, batch, devId, items, emps) {
-    const stats = { inserted: 0, duplicates: 0, unmatched: 0, invalid: 0, days_recomputed: 0, unmatched_ids: [] };
+router.post('/punches', asyncHandler(async (req, res) => {
+    await ensureSchema();
+    const { batch_id, device_id, punches } = req.body || {};
+    const batch = await ownBatch(req, batch_id);
+    if (!batch) return res.status(404).json({ error: 'Import batch not found' });
+    if (batch.status === 'reverted') return res.status(409).json({ error: 'This batch was already reverted' });
+    if (!Array.isArray(punches) || punches.length === 0) return res.status(400).json({ error: 'punches must be a non-empty array' });
+    if (punches.length > 2000) return res.status(400).json({ error: 'At most 2000 punches per call' });
+
+    const companyId = req.user.companyId;
+    const devId = device_id || batch.device_id || null;
+    const emps = await employeeMap(companyId);
+
+    // 1. resolve + normalise
+    const items = [];
+    let unmatched = 0, invalid = 0;
     const unmatchedIds = new Set();
-    const good = [];
-    const minOk = '2000-01-01 00:00:00';
-    const maxOk = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 19).replace('T', ' ');
-    for (const p of items) {
-        const t = parseTs(p.ts);
-        const code = String(p.code == null ? '' : p.code).trim();
-        // a device whose clock was reset (e.g. 1970) must not create attendance
-        if (!t || !code || t.dt < minOk || t.dt > maxOk) { stats.invalid++; continue; }
+    for (const p of punches) {
+        const t = parseTs(p && p.timestamp);
+        const code = String(p && p.user_id != null ? p.user_id : '').trim();
+        if (!t || !code) { invalid++; continue; }
         const e = emps.get(normCode(code));
-        if (!e) { stats.unmatched++; unmatchedIds.add(code); continue; }
-        good.push({ empId: e.id, code, date: t.date, dt: t.dt, verify: verifyLabel(p.verify), inout: p.inout ?? null,
-            rawVerify: (p.verify !== null && p.verify !== undefined && /^\d+$/.test(String(p.verify))) ? Number(p.verify) : null });
+        if (!e) { unmatched++; unmatchedIds.add(code); continue; }
+        items.push({ empId: e.id, code, date: t.date, dt: t.dt, verify: verifyLabel(p.verify_mode), inout: p.in_out_mode ?? null, rawVerify: p.verify_mode ?? null });
     }
 
+    // 2. dedup against what's stored (one query per employee-month window would be heavy; batch by employee + range)
     const byEmp = new Map();
-    for (const it of good) {
+    for (const it of items) {
         if (!byEmp.has(it.empId)) byEmp.set(it.empId, []);
         byEmp.get(it.empId).push(it);
     }
     const fresh = [];
+    let duplicates = 0;
     for (const [empId, list] of byEmp) {
         const times = [...new Set(list.map((x) => x.dt))];
         const [ex] = await pool.query(
@@ -254,191 +265,41 @@ async function importPunchList(companyId, batch, devId, items, emps) {
             [companyId, empId, ...times]);
         const seen = new Set(ex.map((r) => r.t));
         for (const it of list) {
-            if (seen.has(it.dt)) { stats.duplicates++; continue; }
-            seen.add(it.dt);
+            if (seen.has(it.dt)) { duplicates++; continue; }
+            seen.add(it.dt); // duplicates inside the same upload
             fresh.push(it);
         }
     }
 
+    // 3. insert raw punches + punch events in bulk
     const CHUNK = 500;
     for (let i = 0; i < fresh.length; i += CHUNK) {
         const part = fresh.slice(i, i + CHUNK);
-        // raw_punches may already hold these (cloud devices push there first) - never insert a second copy,
-        // just link the existing row to its employee.
-        const codes = [...new Set(part.map((x) => x.code))];
-        const lo = part.reduce((m, x) => (x.dt < m ? x.dt : m), part[0].dt);
-        const hi = part.reduce((m, x) => (x.dt > m ? x.dt : m), part[0].dt);
-        const [rawEx] = await pool.query(
-            `SELECT device_user_id AS c, DATE_FORMAT(punch_time, '%Y-%m-%d %H:%i:%s') AS t FROM raw_punches
-              WHERE company_id = ? AND device_id <=> ? AND device_user_id IN (${codes.map(() => '?').join(',')}) AND punch_time BETWEEN ? AND ?`,
-            [companyId, devId, ...codes, lo, hi]);
-        const rawSeen = new Set(rawEx.map((r) => `${r.c}|${r.t}`));
-        const rawNew = part.filter((x) => !rawSeen.has(`${x.code}|${x.dt}`));
-        if (rawNew.length) {
-            await pool.query(
-                `INSERT INTO raw_punches (company_id, device_id, device_user_id, employee_id, punch_time, verify_mode, in_out_mode, import_batch_id) VALUES ${rawNew.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`,
-                rawNew.flatMap((x) => [companyId, devId, x.code, x.empId, x.dt, x.rawVerify, x.inout, batch.id]));
-        }
-        const linked = new Map(part.map((x) => [x.code, x.empId]));
-        for (const [code, empId] of linked) {
-            await pool.query('UPDATE raw_punches SET employee_id = ? WHERE company_id = ? AND device_user_id = ? AND employee_id IS NULL',
-                [empId, companyId, code]);
-        }
+        await pool.query(
+            `INSERT INTO raw_punches (company_id, device_id, device_user_id, employee_id, punch_time, verify_mode, in_out_mode, import_batch_id) VALUES ${part.map(() => '(?,?,?,?,?,?,?,?)').join(',')}`,
+            part.flatMap((x) => [companyId, devId, x.code, x.empId, x.dt, (x.rawVerify !== null && x.rawVerify !== '' && /^\d+$/.test(String(x.rawVerify))) ? Number(x.rawVerify) : null, x.inout, batch.id]));
         await pool.query(
             `INSERT INTO punch_events (company_id, employee_id, date, punch_time, punch_type, source, device_id, verify_mode, import_batch_id) VALUES ${part.map(() => "(?,?,?,?,'in','scanner',?,?,?)").join(',')}`,
             part.flatMap((x) => [companyId, x.empId, x.date, x.dt, devId, x.verify, batch.id]));
     }
 
+    // 4. recompute attendance (+ overtime) for every affected employee-day
     const days = new Map();
     for (const it of fresh) days.set(`${it.empId}|${it.date}`, { empId: it.empId, date: it.date, verify: it.verify });
-    for (const d of days.values()) await rederiveDay(companyId, d.empId, d.date, devId, d.verify);
+    for (const d of days.values()) {
+        const checkOut = await rederiveDay(companyId, d.empId, d.date, devId, d.verify);
+        if (checkOut) {
+            await computeAndRecordOvertime(companyId, d.empId, d.date, checkOut).catch((e) => console.error('Overtime (import) failed:', e.message));
+        }
+    }
 
-    stats.inserted = fresh.length;
-    stats.days_recomputed = days.size;
-    stats.unmatched_ids = [...unmatchedIds].slice(0, 50);
     await pool.query(
         'UPDATE import_batches SET punches_inserted = punches_inserted + ?, punches_duplicate = punches_duplicate + ?, punches_unmatched = punches_unmatched + ? WHERE id = ?',
-        [stats.inserted, stats.duplicates, stats.unmatched, batch.id]);
-    return stats;
-}
-
-async function openBatch(req, res) {
-    const batch = await ownBatch(req, (req.body || {}).batch_id || req.params.id);
-    if (!batch) { res.status(404).json({ error: 'Import batch not found' }); return null; }
-    if (batch.status === 'reverted') { res.status(409).json({ error: 'This batch was already reverted' }); return null; }
-    return batch;
-}
-
-/**
- * POST /device-import/punches
- * { batch_id, device_id, punches: [{ user_id, timestamp: 'YYYY-MM-DD HH:mm:ss', verify_mode?, in_out_mode? }] }  <= 2000 per call
- */
-router.post('/punches', asyncHandler(async (req, res) => {
-    await ensureSchema();
-    const batch = await openBatch(req, res); if (!batch) return;
-    const { device_id, punches } = req.body || {};
-    if (!Array.isArray(punches) || punches.length === 0) return res.status(400).json({ error: 'punches must be a non-empty array' });
-    if (punches.length > 2000) return res.status(400).json({ error: 'At most 2000 punches per call' });
-    const emps = await employeeMap(req.user.companyId);
-    const stats = await importPunchList(req.user.companyId, batch, device_id || batch.device_id || null, punches.map((p) => ({
-        code: p && p.user_id, ts: p && p.timestamp, verify: p && p.verify_mode, inout: p && p.in_out_mode,
-    })), emps);
-    res.status(201).json(stats);
-}));
-
-/**
- * GET /device-import/raw-summary?device_id=&from=&to=
- * What a cloud (ADMS) device has already pushed to this server: per device user id, how many punches and the
- * first/last date, and how many are not linked to an employee yet (their user was not in the app when they arrived).
- */
-router.get('/raw-summary', asyncHandler(async (req, res) => {
-    await ensureSchema();
-    const { device_id, from, to } = req.query;
-    if (!device_id) return res.status(400).json({ error: 'device_id required' });
-    const params = [req.user.companyId, device_id];
-    let where = 'company_id = ? AND device_id = ?';
-    if (from) { where += ' AND punch_time >= ?'; params.push(`${String(from).slice(0, 10)} 00:00:00`); }
-    if (to) { where += ' AND punch_time <= ?'; params.push(`${String(to).slice(0, 10)} 23:59:59`); }
-    const [rows] = await pool.query(
-        `SELECT device_user_id AS user_id, COUNT(*) AS cnt, SUM(employee_id IS NULL) AS unlinked,
-                DATE_FORMAT(MIN(punch_time), '%Y-%m-%d %H:%i:%s') AS first_t, DATE_FORMAT(MAX(punch_time), '%Y-%m-%d %H:%i:%s') AS last_t
-           FROM raw_punches WHERE ${where} GROUP BY device_user_id`, params);
-    res.json({
-        total: rows.reduce((a, r) => a + Number(r.cnt), 0),
-        unlinked: rows.reduce((a, r) => a + Number(r.unlinked || 0), 0),
-        per_user: rows.map((r) => ({ user_id: r.user_id, count: Number(r.cnt), unlinked: Number(r.unlinked || 0), first: r.first_t, last: r.last_t })),
+        [fresh.length, duplicates, unmatched, batch.id]);
+    res.status(201).json({
+        inserted: fresh.length, duplicates, unmatched, invalid,
+        unmatched_ids: [...unmatchedIds].slice(0, 50), days_recomputed: days.size,
     });
-}));
-
-/**
- * POST /device-import/punches-from-raw
- * { batch_id, device_id, from?, to?, after_id? }  -> processes the next <= 1500 stored raw punches of that device
- * (ordered by id) and returns { ...stats, last_id, done }. The client repeats with after_id = last_id until done.
- * This builds attendance for punches that arrived before their employee existed.
- */
-router.post('/punches-from-raw', asyncHandler(async (req, res) => {
-    await ensureSchema();
-    const batch = await openBatch(req, res); if (!batch) return;
-    const { device_id, from, to, after_id } = req.body || {};
-    if (!device_id) return res.status(400).json({ error: 'device_id required' });
-    const params = [req.user.companyId, device_id, Number(after_id) || 0];
-    let where = 'company_id = ? AND device_id = ? AND id > ?';
-    if (from) { where += ' AND punch_time >= ?'; params.push(`${String(from).slice(0, 10)} 00:00:00`); }
-    if (to) { where += ' AND punch_time <= ?'; params.push(`${String(to).slice(0, 10)} 23:59:59`); }
-    const LIMIT = 1500;
-    const [rows] = await pool.query(
-        `SELECT id, device_user_id, DATE_FORMAT(punch_time, '%Y-%m-%d %H:%i:%s') AS t, verify_mode, in_out_mode
-           FROM raw_punches WHERE ${where} ORDER BY id ASC LIMIT ${LIMIT}`, params);
-    if (rows.length === 0) return res.json({ inserted: 0, duplicates: 0, unmatched: 0, invalid: 0, days_recomputed: 0, unmatched_ids: [], last_id: Number(after_id) || 0, done: true });
-    const emps = await employeeMap(req.user.companyId);
-    const stats = await importPunchList(req.user.companyId, batch, device_id, rows.map((r) => ({
-        code: r.device_user_id, ts: r.t, verify: r.verify_mode, inout: r.in_out_mode,
-    })), emps);
-    res.json({ ...stats, last_id: rows[rows.length - 1].id, done: rows.length < LIMIT });
-}));
-
-/**
- * POST /device-import/batches/:id/overtime  { offset?, limit? }
- * Overtime for every employee-day this batch touched, in slices so the app can show a real progress bar.
- */
-router.post('/batches/:id/overtime', asyncHandler(async (req, res) => {
-    await ensureSchema();
-    const b = await ownBatch(req, req.params.id);
-    if (!b) return res.status(404).json({ error: 'Import batch not found' });
-    const offset = Math.max(0, Number((req.body || {}).offset) || 0);
-    const limit = Math.min(500, Math.max(1, Number((req.body || {}).limit) || 200));
-    const companyId = req.user.companyId;
-    const [[{ total }]] = await pool.query('SELECT COUNT(*) AS total FROM (SELECT DISTINCT employee_id, date FROM punch_events WHERE company_id = ? AND import_batch_id = ?) x', [companyId, b.id]);
-    const [days] = await pool.query(
-        `SELECT DISTINCT employee_id, DATE_FORMAT(date, '%Y-%m-%d') AS d FROM punch_events WHERE company_id = ? AND import_batch_id = ?
-          ORDER BY employee_id, d LIMIT ? OFFSET ?`, [companyId, b.id, limit, offset]);
-    for (const day of days) {
-        const [[att]] = await pool.query(
-            "SELECT DATE_FORMAT(check_out, '%Y-%m-%d %H:%i:%s') AS co FROM attendance WHERE company_id = ? AND employee_id = ? AND date = ?",
-            [companyId, day.employee_id, day.d]);
-        if (att && att.co) {
-            await computeAndRecordOvertime(companyId, day.employee_id, day.d, att.co).catch((e) => console.error('Overtime (import) failed:', e.message));
-        }
-    }
-    const processed = offset + days.length;
-    res.json({ processed, total: Number(total), done: processed >= Number(total) || days.length === 0 });
-}));
-
-/**
- * POST /device-import/biometrics   (only when the admin ticked fingerprints and/or faces)
- * { items: [{ user_id, fingers?: [{index, data}], face?: '<base64>' }] }
- * Fingerprint templates go to employee_fingerprints (what Employee Details already reads); face templates to
- * employee_faces. Both only for employees that exist. Never touches punches or attendance.
- */
-router.post('/biometrics', asyncHandler(async (req, res) => {
-    await ensureSchema();
-    const items = Array.isArray(req.body && req.body.items) ? req.body.items : null;
-    if (!items) return res.status(400).json({ error: 'items (array) required' });
-    if (items.length > 200) return res.status(400).json({ error: 'At most 200 users per call' });
-    await pool.query(`CREATE TABLE IF NOT EXISTS employee_fingerprints (
-        employee_id BIGINT UNSIGNED NOT NULL, finger_index TINYINT NOT NULL, template MEDIUMTEXT NOT NULL,
-        PRIMARY KEY (employee_id, finger_index)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-    await pool.query(`CREATE TABLE IF NOT EXISTS employee_faces (
-        employee_id BIGINT UNSIGNED NOT NULL PRIMARY KEY, template MEDIUMTEXT NOT NULL,
-        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
-    const emps = await employeeMap(req.user.companyId);
-    let fingers = 0, faces = 0, unknown = 0;
-    for (const it of items) {
-        const e = emps.get(normCode(it && it.user_id));
-        if (!e) { unknown++; continue; }
-        for (const f of Array.isArray(it.fingers) ? it.fingers : []) {
-            const idx = Number(f && f.index);
-            const data = f && f.data != null ? String(f.data) : '';
-            if (!Number.isInteger(idx) || idx < 0 || idx > 9 || !data) continue;
-            await pool.query('INSERT INTO employee_fingerprints (employee_id, finger_index, template) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE template = VALUES(template)', [e.id, idx, data]);
-            fingers++;
-        }
-        if (it.face) {
-            await pool.query('INSERT INTO employee_faces (employee_id, template) VALUES (?, ?) ON DUPLICATE KEY UPDATE template = VALUES(template)', [e.id, String(it.face)]);
-            faces++;
-        }
-    }
-    res.json({ fingers, faces, unknown });
 }));
 
 // POST /device-import/batches/:id/finish

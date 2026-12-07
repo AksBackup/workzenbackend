@@ -128,23 +128,6 @@ router.post('/users/refresh', requireAdmin, asyncHandler(async (req, res) => {
     res.status(202).json({ id });
 }));
 
-/**
- * POST /devices/:id/cloud/punches/resend
- * Asks the device to upload its WHOLE stored punch history again (migration use: the device holds months of
- * punches the server never saw). The device answers by pushing ATTLOG rows to POST /iclock/cdata like any live
- * punch - they land in raw_punches (and in attendance for employees that already exist). Resetting the stored
- * stamp makes the next handshake ask for everything as well.
- */
-router.post('/punches/resend', requireAdmin, asyncHandler(async (req, res) => {
-    const device = await getDevice(req, res); if (!device) return;
-    await pool.query('UPDATE devices SET adms_last_stamp = NULL WHERE id = ?', [device.id]);
-    const end = new Date(Date.now() + 86400000);
-    const endStr = `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())} 23:59:59`;
-    const id = await enqueue(device, 'query_attlog', `DATA QUERY ATTLOG StartTime=2000-01-01 00:00:00\tEndTime=${endStr}`,
-        ['DATA QUERY tablename=ATTLOG,fielddesc=*,filter=*', 'DATA QUERY ATTLOG StartTime=2000-01-01\tEndTime=2099-12-31']);
-    res.status(202).json({ id });
-}));
-
 // ---- push / delete / rename / card / admin --------------------------------
 router.post('/users', requireAdmin, asyncHandler(async (req, res) => {
     const device = await getDevice(req, res); if (!device) return;
